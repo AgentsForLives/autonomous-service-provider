@@ -143,11 +143,15 @@ export async function recoverTransaction(config: Config, payment: Payment, first
   // The authorization is live for at most 90 seconds. Keep the lookup small even on late retries.
   const head = await blockNumber(config);
   const last = Math.min(head, first + 499);
-  const logs = await rpc(config, 'eth_getLogs', [{ address: config.asset, topics,
-    fromBlock: '0x' + first.toString(16), toBlock: '0x' + last.toString(16) }]);
-  if (!Array.isArray(logs)) throw new Problem(503, 'Chain confirmation unavailable');
-  const log = logs.find((entry: Log) => match(entry, config.asset, topics) && validHash(entry.transactionHash));
-  return log?.transactionHash?.toLowerCase() as string | undefined;
+  // The public Base endpoints limit eth_getLogs to a 200-block range.
+  for (let start = first; start <= last; start += 200) {
+    const end = Math.min(start + 199, last);
+    const logs = await rpc(config, 'eth_getLogs', [{ address: config.asset, topics,
+      fromBlock: '0x' + start.toString(16), toBlock: '0x' + end.toString(16) }]);
+    if (!Array.isArray(logs)) throw new Problem(503, 'Chain confirmation unavailable');
+    const log = logs.find((entry: Log) => match(entry, config.asset, topics) && validHash(entry.transactionHash));
+    if (log) return log.transactionHash.toLowerCase() as string;
+  }
 }
 
 export async function confirm(config: Config, payment: Payment, transaction: string): Promise<Proof | undefined> {

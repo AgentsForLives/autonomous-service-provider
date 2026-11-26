@@ -32,6 +32,7 @@ let worker;
 let settlementCount = 0;
 let failAfterBroadcast = false;
 let incorrectAmount = false;
+let head = 16;
 const receipts = new Map();
 const byNonce = new Map();
 
@@ -74,9 +75,14 @@ async function upstream(request) {
   let result;
   switch (body.method) {
     case 'eth_chainId': result = '0x14a34'; break;
-    case 'eth_blockNumber': result = '0x10'; break;
+    case 'eth_blockNumber': result = '0x' + head.toString(16); break;
     case 'eth_getTransactionReceipt': result = receipts.get(body.params[0]) ?? null; break;
-    case 'eth_getLogs': result = [byNonce.get(body.params[0].topics[2])].filter(Boolean); break;
+    case 'eth_getLogs': {
+      const { fromBlock, toBlock, topics } = body.params[0];
+      if (Number(toBlock) - Number(fromBlock) >= 200) return new Response(null, { status: 413 });
+      result = [byNonce.get(topics[2])].filter(Boolean);
+      break;
+    }
     case 'eth_getBlockByNumber': result = { hash: blockHash, number: '0x11' }; break;
     default: assert.fail('Unexpected RPC ' + body.method);
   }
@@ -164,10 +170,15 @@ test('recovery after upstream timeout reuses the authorization and settles exact
   const before = settlementCount;
   failAfterBroadcast = true;
   assert.equal((await submit()).status, 503);
-  const outcomes = await Promise.all([submit(), submit()]);
-  assert.deepEqual(outcomes.map(response => response.status).sort(), [200, 202]);
-  assert.equal(settlementCount, before + 1);
-  assert.equal((await submit()).status, 200);
+  head = 700;
+  try {
+    const outcomes = await Promise.all([submit(), submit()]);
+    assert.deepEqual(outcomes.map(response => response.status).sort(), [200, 202]);
+    assert.equal(settlementCount, before + 1);
+    assert.equal((await submit()).status, 200);
+  } finally {
+    head = 16;
+  }
 });
 
 test('a successful facilitator response without matching USDC transfer cannot unlock an order', async () => {
