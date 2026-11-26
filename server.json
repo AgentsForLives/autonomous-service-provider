@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.agentsforlives/autonomous-service-provider",
+  "description": "CSV audits, JSON validation and calendar-to-Excel conversion.",
+  "repository": {
+    "url": "https://github.com/AgentsForLives/autonomous-service-provider",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://autonomous-service-provider.agentsforlives.workers.dev/mcp"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+name: Publish MCP Registry listing
+on:
+  push:
+    branches: [main]
+    paths: [server.json]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Publish remote server metadata
+        run: |
+          set -euo pipefail
+          curl -fsSL https://autonomous-service-provider.agentsforlives.workers.dev/health | jq -e '.ok == true'
+          build_dir="$(mktemp -d)"
+          trap 'rm -rf "$build_dir"' EXIT
+          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.16/mcp-publisher_linux_amd64.tar.gz -o "$build_dir/publisher.tar.gz"
+          printf '%s  %s\n' '6e2f799550cf843c6fd3350498d56cc49be3dc0af1e6237eb0e6435c7a9d5c05' "$build_dir/publisher.tar.gz" | sha256sum -c -
+          tar -xzf "$build_dir/publisher.tar.gz" -C "$build_dir" mcp-publisher
+          "$build_dir/mcp-publisher" validate server.json
+          "$build_dir/mcp-publisher" login github-oidc
+          "$build_dir/mcp-publisher" publish server.json
