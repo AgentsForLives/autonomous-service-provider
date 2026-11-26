@@ -1,0 +1,216 @@
+import { strToU8, zipSync } from 'fflate';
+
+export class Problem extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+export function requireValue(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Problem(400, message);
+}
+export function object(value: unknown): Record<string, unknown> {
+  requireValue(value && typeof value === 'object' && !Array.isArray(value), 'Expected a JSON object');
+  return value as Record<string, unknown>;
+}
+export const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+export const services = [
+  { id: 'csv-preflight', name: 'CSV Preflight', description: 'Report row widths, missing required cells, duplicate records and conflicting keys.', cents: 200, output: 'application/json' },
+  { id: 'json-validation', name: 'JSON Validation', description: 'Check JSON syntax and required top-level object keys.', cents: 100, output: 'application/json' },
+  { id: 'calendar-to-excel', name: 'Calendar to Excel', description: 'Convert a calendar CSV to an XLSX with Events and Review sheets.', cents: 200, output: xlsx },
+] as const;
+export type Service = typeof services[number];
+export type Result = { mediaType: string; data?: unknown; base64?: string };
+export function serviceFor(id: unknown): Service {
+  const service = services.find(item => item.id === id);
+  if (!service) throw new Problem(400, 'Unknown service');
+  return service;
+}
+
+function csvRecords(input: string): string[][] {
+  const text = input.replace(/^\uFEFF/u, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let value = '';
+  let state: 'start' | 'plain' | 'quoted' | 'closed' = 'start';
+  const field = () => {
+    requireValue(row.length < 32, 'CSV exceeds 32 columns');
+    row.push(value);
+    value = '';
+    state = 'start';
+  };
+  const record = () => {
+    field();
+    requireValue(rows.length < 201, 'CSV exceeds 200 data records');
+    rows.push(row);
+    row = [];
+  };
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (state === 'quoted') {
+      if (character !== '"') value += character;
+      else if (text[index + 1] === '"') { value += '"'; index++; }
+      else state = 'closed';
+    } else if (character === ',') field();
+    else if (character === '\n' || character === '\r') {
+      record();
+      if (character === '\r' && text[index + 1] === '\n') index++;
+    } else {
+      requireValue(state !== 'closed', 'Unexpected character after closing quote');
+      if (character === '"') {
+        requireValue(state === 'start', 'Unexpected quote in unquoted field');
+        state = 'quoted';
+      } else {
+        value += character;
+        state = 'plain';
+      }
+    }
+    requireValue(value.length <= 1024, 'CSV cell exceeds 1024 characters');
+  }
+  requireValue(state !== 'quoted', 'Unterminated quoted CSV field');
+  if (state !== 'start' || row.length) record();
+  requireValue(rows.length, 'CSV is empty');
+  return rows;
+}
+
+function names(value: unknown): string[] {
+  if (value === undefined) return [];
+  requireValue(Array.isArray(value) && value.length <= 32 &&
+    value.every(name => typeof name === 'string' && name.trim() && name.length <= 128), 'Invalid required names');
+  return [...new Set(value as string[])];
+}
+
+function preflight(input: string, options: Record<string, unknown>) {
+  const [header, ...rows] = csvRecords(input);
+  requireValue(header.every(name => name.trim()) && new Set(header).size === header.length,
+    'CSV header contains blank or duplicate names');
+  const required = names(options.required);
+  if (options.key !== undefined) {
+    requireValue(typeof options.key === 'string', 'Invalid key column');
+    required.push(options.key);
+  }
+  requireValue(required.every(name => header.includes(name)), 'Required/key header is absent');
+  const indexes = [...new Set(required)].map(name => header.indexOf(name));
+  const key = header.indexOf(options.key as string);
+  const seen = new Map<string, number>();
+  const keys = new Map<string, { signature: string; row: number }>();
+  const issues: unknown[] = [];
+  rows.forEach((row, index) => {
+    const number = index + 2;
+    if (row.length !== header.length) issues.push({ row: number, issue: 'width', actual: row.length });
+    const missing = indexes.filter(column => !row[column]?.trim()).map(column => header[column]);
+    if (missing.length) issues.push({ row: number, issue: 'required', columns: missing });
+    const signature = JSON.stringify(row);
+    const previous = seen.get(signature);
+    if (previous !== undefined) issues.push({ row: number, issue: 'duplicate', firstRow: previous });
+    else seen.set(signature, number);
+    if (key >= 0 && row[key]?.trim()) {
+      const first = keys.get(row[key]);
+      if (first && first.signature !== signature) issues.push({ row: number, issue: 'conflicting_key', firstRow: first.row });
+      if (!first) keys.set(row[key], { signature, row: number });
+    }
+  });
+  return { records: rows.length, columns: header, issues };
+}
+
+function jsonValidation(input: string, options: Record<string, unknown>) {
+  const required = names(options.required);
+  let value: unknown;
+  try { value = JSON.parse(input); }
+  catch { return { valid: false, syntaxValid: false, missingKeys: [] }; }
+  const missingKeys = required.filter(key => !value || typeof value !== 'object' ||
+    Array.isArray(value) || !Object.hasOwn(value, key));
+  return { valid: !missingKeys.length, syntaxValid: true, missingKeys };
+}
+
+function excelDate(value: string) {
+  if (!/^\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?$/.test(value)) return undefined;
+  const normalized = value.replace(' ', 'T') + (value.length === 16 ? ':00' : '');
+  const stamp = Date.parse(normalized + 'Z');
+  if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0, 19) !== normalized ||
+    normalized < '1900-03-01' || normalized > '9999-01-01') return undefined;
+  return stamp / 86400000 + 25569;
+}
+
+function xml(value: string) {
+  return value.replace(/[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '�')
+    .replace(/_x([0-9a-f]{4})_/gi, '_x005F_x$1_')
+    .replace(/[<>&]/g, character => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' })[character]!);
+}
+
+function calendarWorkbook(input: string, validateOnly: boolean): string {
+  const [header, ...rows] = csvRecords(input);
+  const expected = ['event_id', 'title', 'start_local', 'end_local', 'time_zone'];
+  requireValue(new Set(header).size === header.length && expected.every(name => header.includes(name)),
+    'Expected unique calendar headers including ' + expected.join(', '));
+  requireValue(rows.length <= 100, 'Calendar limit is 100 events');
+  const indexes = expected.map(name => header.indexOf(name));
+  const review: string[][] = [['Event ID', 'Issue']];
+  const events: (string | number)[][] = [['Event ID', 'Title', 'Start', 'End', 'Time zone']];
+  const zones = new Map<string, boolean>();
+  const ids = new Set<string>();
+  rows.forEach((row, index) => {
+    requireValue(row.length === header.length, 'Invalid calendar record width at row ' + (index + 2));
+    const [id, title, start, end, zone] = indexes.map(column => row[column]);
+    const first = excelDate(start);
+    const last = excelDate(end);
+    let zoneValid = zones.get(zone);
+    if (zoneValid === undefined) {
+      try { new Intl.DateTimeFormat('en', { timeZone: zone }); zoneValid = true; }
+      catch { zoneValid = false; }
+      zones.set(zone, zoneValid);
+    }
+    if (!id.trim() || ids.has(id)) review.push([id, 'Missing or duplicate event ID']);
+    ids.add(id);
+    if (first === undefined) review.push([id, 'Missing or invalid start']);
+    if (last === undefined) review.push([id, 'Missing or invalid end']);
+    if (first !== undefined && last !== undefined && first > last) review.push([id, 'End precedes start']);
+    if (!zoneValid) review.push([id, 'Missing or invalid time zone']);
+    events.push([id, title, first ?? '', last ?? '', zone]);
+  });
+  if (validateOnly) return '';
+  const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const sheet = (data: (string | number)[][]) => '<worksheet xmlns="' + main + '"><sheetData>' +
+    data.map((row, index) => '<row r="' + (index + 1) + '">' + row.map((cell, column) => {
+      const ref = String.fromCharCode(65 + column) + (index + 1);
+      return typeof cell === 'number' ? '<c r="' + ref + '" s="1"><v>' + cell + '</v></c>' :
+        '<c r="' + ref + '" t="inlineStr"><is><t xml:space="preserve">' + xml(cell) + '</t></is></c>';
+    }).join('') + '</row>').join('') + '</sheetData></worksheet>';
+  const ct = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
+  const files = {
+    '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
+      Object.entries({ '/xl/workbook.xml': ct + 'sheet.main+xml', '/xl/styles.xml': ct + 'styles+xml',
+        '/xl/worksheets/sheet1.xml': ct + 'worksheet+xml', '/xl/worksheets/sheet2.xml': ct + 'worksheet+xml' })
+        .map(([part, type]) => '<Override PartName="' + part + '" ContentType="' + type + '"/>').join('') + '</Types>',
+    '_rels/.rels': '<Relationships xmlns="' + pkg + '"><Relationship Id="rId1" Type="' + rel + '/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    'xl/workbook.xml': '<workbook xmlns="' + main + '" xmlns:r="' + rel + '"><sheets><sheet name="Events" sheetId="1" r:id="rId1"/><sheet name="Review" sheetId="2" r:id="rId2"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships xmlns="' + pkg + '">' +
+      ['worksheets/sheet1.xml', 'worksheets/sheet2.xml', 'styles.xml'].map((part, index) =>
+        '<Relationship Id="rId' + (index + 1) + '" Type="' + rel + '/' + (index < 2 ? 'worksheet' : 'styles') + '" Target="' + part + '"/>').join('') + '</Relationships>',
+    'xl/styles.xml': '<styleSheet xmlns="' + main + '"><numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+    'xl/worksheets/sheet1.xml': sheet(events),
+    'xl/worksheets/sheet2.xml': sheet(review),
+  };
+  const bytes = zipSync(Object.fromEntries(Object.entries(files).map(([path, data]) => [path, strToU8(data)])), { level: 0 });
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+  }
+  return btoa(binary);
+}
+
+export function run(service: Service, input: unknown, rawOptions: unknown, validateOnly = false): Result {
+  requireValue(typeof input === 'string' && input.length <= 8192, 'Input must be text up to 8192 UTF-16 units');
+  const options = rawOptions === undefined ? {} : object(rawOptions);
+  const permitted: readonly string[] = service.id === 'csv-preflight' ? ['required', 'key'] :
+    service.id === 'json-validation' ? ['required'] : [];
+  requireValue(Object.keys(options).every(key => permitted.includes(key)), 'Unsupported option');
+  switch (service.id) {
+    case 'csv-preflight': return { mediaType: service.output, data: preflight(input, options) };
+    case 'json-validation': return { mediaType: service.output, data: jsonValidation(input, options) };
+    case 'calendar-to-excel': return { mediaType: service.output, base64: calendarWorkbook(input, validateOnly) };
+  }
+}

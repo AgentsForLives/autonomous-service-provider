@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "autonomous-service-provider",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-26",
+  "workers_dev": true,
+  "preview_urls": false,
+  "ratelimits": [{ "name": "INTAKE", "namespace_id": "872621", "simple": { "limit": 40, "period": 60 } }],
+  "durable_objects": {
+    "bindings": [{ "name": "ORDERS", "class_name": "OrderBook" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OrderBook"] }]
+}
