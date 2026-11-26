@@ -16,9 +16,9 @@ export function object(value: unknown): Record<string, unknown> {
 }
 export const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 export const services = [
-  { id: 'csv-preflight', name: 'CSV Preflight', description: 'Report row widths, missing required cells, duplicate records and conflicting keys.', cents: 200, output: 'application/json' },
-  { id: 'json-validation', name: 'JSON Validation', description: 'Check JSON syntax and required top-level object keys.', cents: 100, output: 'application/json' },
-  { id: 'calendar-to-excel', name: 'Calendar to Excel', description: 'Convert a calendar CSV to an XLSX with Events and Review sheets.', cents: 200, output: xlsx },
+  { id: 'csv-preflight', name: 'CSV Preflight', description: 'Report row widths, missing required cells, duplicate records and conflicting keys.', cents: 200, x402Cents: 5, output: 'application/json' },
+  { id: 'json-validation', name: 'JSON Validation', description: 'Check JSON syntax and required top-level object keys.', cents: 100, x402Cents: 1, output: 'application/json' },
+  { id: 'calendar-to-excel', name: 'Calendar to Excel', description: 'Convert a calendar CSV to an XLSX with Events and Review sheets.', cents: 200, x402Cents: 10, output: xlsx },
 ] as const;
 export type Service = typeof services[number];
 export type Result = { mediaType: string; data?: unknown; base64?: string };

@@ -13,8 +13,11 @@
     "fflate": "0.8.2"
   },
   "devDependencies": {
-    "wrangler": "4.168.0",
-    "typescript": "6.0.3"
+    "@x402/core": "2.32.0",
+    "@x402/evm": "2.32.0",
+    "typescript": "6.0.3",
+    "viem": "2.58.0",
+    "wrangler": "4.168.0"
   },
   "engines": {
     "node": ">=24"

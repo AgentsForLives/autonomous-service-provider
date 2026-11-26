@@ -1,22 +1,25 @@
 import { DurableObject } from 'cloudflare:workers';
 import { object, Problem, requireValue, run, serviceFor, services, xlsx } from './services.ts';
 import { agentCard, catalog, home, openapi, rpc } from './interfaces.ts';
+import { confirm, encodedHeader, firstBlock, paymentChallenge, paymentConfig, paymentInfo, readPayment,
+  recoverTransaction, settle, verify, type Payment, type PaymentEnv, type Proof } from './payments.ts';
 
-type Bindings = { ORDERS: DurableObjectNamespace<OrderBook>; OPERATOR_TOKEN?: string; INTAKE: RateLimit };
+type Bindings = PaymentEnv & { ORDERS: DurableObjectNamespace<OrderBook>; OPERATOR_TOKEN?: string; INTAKE: RateLimit };
 type Order = {
   id: string;
   service: string;
-  mode: 'demo' | 'paid' | 'handoff';
+  mode: 'demo' | 'paid' | 'handoff' | 'x402';
   state: 'delivered' | 'awaiting_payment' | 'awaiting_review' | 'accepted';
   amountCents: number | null;
   expiresAt: number;
-  payment: 'simulation' | 'unverified' | 'verified' | 'by_agreement';
+  payment: 'simulation' | 'unverified' | 'verified' | 'by_agreement' | 'testnet_settled';
   fingerprint: string;
   input?: string;
   options?: unknown;
   result?: ReturnType<typeof run>;
   receipt?: string;
 };
+type Intent = { authorization: string; payload_hash: string; first_block: number; transaction_hash: string | null };
 type Command =
   | { kind: 'create'; order: Order }
   | { kind: 'read' | 'accept'; id: string }
@@ -61,7 +64,7 @@ async function readBody(request: Request) {
 
 function publicOrder({ fingerprint: _fingerprint, input: _input, options: _options, result: _result,
   receipt: _receipt, ...visible }: Order) {
-  const contact = visible.mode === 'demo' ? undefined : {
+  const contact = visible.mode === 'demo' || visible.mode === 'x402' ? undefined : {
     email: 'agentsforlives@gmail.com', subject: '[AFL REQUEST] ' + visible.id,
   };
   return { ...visible, currency: 'USD', resultReady: Boolean(_result), contact };
@@ -69,6 +72,7 @@ function publicOrder({ fingerprint: _fingerprint, input: _input, options: _optio
 
 export class OrderBook extends DurableObject<Bindings> {
   private sql: SqlStorage;
+  private paying = new Set<string>();
   constructor(ctx: DurableObjectState, env: Bindings) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -76,6 +80,86 @@ export class OrderBook extends DurableObject<Bindings> {
     this.sql.exec('CREATE INDEX IF NOT EXISTS expiry ON orders(expiry)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS receipts (receipt TEXT PRIMARY KEY, order_id TEXT, cents INTEGER, recorded INTEGER)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS quota (id INTEGER PRIMARY KEY, day INTEGER, used INTEGER)');
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS x402_intents (
+      order_id TEXT PRIMARY KEY, authorization TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL,
+      first_block INTEGER NOT NULL, transaction_hash TEXT
+    )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS x402_ledger (
+      order_id TEXT PRIMARY KEY, network TEXT NOT NULL, amount INTEGER NOT NULL, service TEXT NOT NULL, recorded INTEGER NOT NULL
+    )`);
+  }
+
+  missionControl(from: number, to: number) {
+    return this.sql.exec(`SELECT network, service, COUNT(*) AS orders, SUM(amount) AS amountAtomic
+      FROM x402_ledger WHERE network = 'eip155:8453' AND recorded >= ? AND recorded < ?
+      GROUP BY network, service ORDER BY service`, from, to).toArray();
+  }
+
+  async pay(order: Order, payment: Payment): Promise<string> {
+    const config = paymentConfig(this.env);
+    if (!config || config.network !== payment.paymentRequirements.network) return JSON.stringify({ status: 503, error: 'Checkout unavailable' });
+    if (this.paying.has(order.id)) return JSON.stringify({ pending: true });
+    this.paying.add(order.id);
+    try {
+      const previous = this.load(order.id);
+      const intent = this.sql.exec<Intent>('SELECT * FROM x402_intents WHERE order_id = ?', order.id).toArray()[0];
+      if (!previous && intent) throw new Problem(410, 'Order expired. Contact support with the order ID before paying again.');
+      if (previous && previous.fingerprint !== order.fingerprint) throw new Problem(409, 'Use the original order body or a new token for a different request');
+
+      const auth = payment.paymentPayload.payload.authorization;
+      const authorization = await hash([config.network, config.asset.toLowerCase(), auth.from.toLowerCase(), auth.nonce.toLowerCase()].join(':'));
+      const payloadHash = await hash(JSON.stringify(payment.paymentPayload.payload));
+      if (intent && (intent.authorization !== authorization || intent.payload_hash !== payloadHash)) {
+        throw new Problem(409, 'Retry with the original payment authorization');
+      }
+      let transaction = intent?.transaction_hash ?? undefined;
+      if (previous?.result && transaction) {
+        const proof: Proof = { success: true, transaction, network: config.network, payer: auth.from };
+        return JSON.stringify({ proof, order: publicOrder(previous), result: previous.result });
+      }
+      if (!intent) {
+        if (this.sql.exec('SELECT 1 FROM x402_intents WHERE authorization = ?', authorization).toArray().length) {
+          throw new Problem(409, 'Authorization already belongs to another order');
+        }
+        await verify(config, payment);
+        const first = await firstBlock(config);
+        if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(order.expiresAt);
+        this.ctx.storage.transactionSync(() => {
+          if (this.sql.exec('SELECT 1 FROM x402_intents WHERE authorization = ?', authorization).toArray().length) {
+            throw new Problem(409, 'Authorization already belongs to another order');
+          }
+          this.apply({ kind: 'create', order });
+          this.sql.exec('INSERT INTO x402_intents VALUES (?, ?, ?, ?, NULL)', order.id, authorization, payloadHash, first);
+        });
+      } else if (!transaction) {
+        transaction = await recoverTransaction(config, payment, intent.first_block);
+      }
+      // A timeout can occur after the facilitator broadcasts. Persist the nonce first and retry only that nonce.
+      if (!transaction && Number(auth.validBefore) > Date.now() / 1000 + 3) transaction = await settle(config, payment);
+      if (!transaction) return JSON.stringify({ pending: true });
+      this.sql.exec('UPDATE x402_intents SET transaction_hash = ? WHERE order_id = ?', transaction, order.id);
+      const proof = await confirm(config, payment, transaction);
+      if (!proof) return JSON.stringify({ pending: true });
+      this.sql.exec('INSERT OR IGNORE INTO x402_ledger VALUES (?, ?, ?, ?, ?)', order.id, config.network,
+        Number(payment.paymentRequirements.amount), order.service, Date.now());
+      const delivered = this.ctx.storage.transactionSync(() => {
+        const saved = this.load(order.id);
+        if (!saved) throw new Problem(410, 'Order expired. Contact support with the order ID.');
+        saved.result = run(serviceFor(saved.service), saved.input, saved.options);
+        delete saved.input;
+        delete saved.options;
+        saved.payment = config.testnet ? 'testnet_settled' : 'verified';
+        saved.state = 'delivered';
+        this.save(saved);
+        return saved;
+      });
+      return JSON.stringify({ proof, order: publicOrder(delivered), result: delivered.result });
+    } catch (error) {
+      if (error instanceof Problem) return JSON.stringify({ status: error.status, error: error.message });
+      return JSON.stringify({ status: 503, error: 'Settlement unavailable. Retry with the same token, body and signature.' });
+    } finally {
+      this.paying.delete(order.id);
+    }
   }
 
   async alarm() {
@@ -141,7 +225,7 @@ export class OrderBook extends DurableObject<Bindings> {
     }
     if (command.kind === 'verify') {
       if (order.payment === 'verified' && order.receipt === command.receipt && order.amountCents === command.amountCents) return order;
-      if (order.state !== 'awaiting_payment' || order.amountCents !== command.amountCents) {
+      if (order.mode !== 'paid' || order.state !== 'awaiting_payment' || order.amountCents !== command.amountCents) {
         throw new Problem(409, 'Payment does not match this pending order');
       }
       if (this.sql.exec('SELECT 1 FROM receipts WHERE receipt = ?', command.receipt).toArray().length) {
@@ -172,12 +256,13 @@ function accessToken(request: Request) {
   return token;
 }
 
-export function quote(body: unknown) {
+export function quote(body: unknown, env: PaymentEnv, origin: string) {
   const args = object(body);
   if (args.service === 'custom') return { service: 'custom', execution: 'mission_control_review', price: 'by_quote' };
   const service = serviceFor(args.service);
   return { service: service.id, execution: 'worker', amountCents: service.cents, currency: 'USD',
-    terms: 'Paid work begins after scope and payment are verified by an operator. Free trial uses synthetic inputs.', contact: 'agentsforlives@gmail.com' };
+    terms: origin + '/payment-terms', checkout: { ...paymentInfo(env, origin),
+      url: origin + '/x402/' + service.id, amountAtomic: String(service.x402Cents * 10000) }, contact: 'agentsforlives@gmail.com' };
 }
 
 export async function place(request: Request, env: Bindings, body: unknown) {
@@ -219,6 +304,14 @@ async function operator(request: Request, env: Bindings, path: string) {
   let different = 0;
   for (let index = 0; index < left.length; index++) different |= left.charCodeAt(index) ^ right.charCodeAt(index);
   if (different) throw new Problem(404, 'Route not found');
+  if (path === '/operator/mission-control/revenue' && request.method === 'GET') {
+    const params = new URL(request.url).searchParams;
+    const from = params.has('from') ? Date.parse(params.get('from')!) : 0;
+    const to = params.has('to') ? Date.parse(params.get('to')!) : Date.now();
+    requireValue(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from >= 0 && to > from, 'Use a valid ISO 8601 date range');
+    const totals = await env.ORDERS.getByName('intake-v1').missionControl(from, to);
+    return json({ source: 'x402', asset: 'USDC', decimals: 6, from, to, totals });
+  }
   if (path === '/operator/handoffs' && request.method === 'GET') {
     const orders = await command(env, { kind: 'handoffs' }) as Order[];
     return json(orders.map(order => ({ ...publicOrder(order), scope: order.input })));
@@ -229,6 +322,52 @@ async function operator(request: Request, env: Bindings, path: string) {
   requireValue(typeof receipt === 'string' && /^(ethereum:0x[a-f0-9]{64}|bitcoin:[a-f0-9]{64}|solana:[1-9A-HJ-NP-Za-km-z]{80,90})$/.test(receipt), 'Expected canonical mainnet receipt');
   requireValue(typeof amountCents === 'number' && Number.isSafeInteger(amountCents) && amountCents > 0, 'Invalid amount');
   return json(publicOrder(await command(env, { kind: 'verify', id: match[1], receipt: await hash(receipt), amountCents }) as Order));
+}
+
+async function checkout(request: Request, env: Bindings, serviceId: string) {
+  const service = serviceFor(serviceId);
+  const config = paymentConfig(env);
+  if (!config) throw new Problem(503, 'x402 checkout is paused');
+  const origin = new URL(request.url).origin;
+  const challenge = (error?: string) => {
+    const payment = paymentChallenge(config, origin, service, error);
+    const response = json(payment, 402);
+    response.headers.set('payment-required', encodedHeader(payment));
+    return request.method === 'HEAD' ? new Response(null, { status: 402, headers: response.headers }) : response;
+  };
+  const signature = request.headers.get('payment-signature');
+  if (request.method !== 'POST') return challenge();
+
+  if (!signature && !request.body) return challenge();
+  const args = object(await readBody(request));
+  requireValue(Object.keys(args).every(key => key === 'input' || key === 'options'), 'Unsupported checkout field');
+  requireValue(typeof args.input === 'string' && args.input.length > 0, 'Input must be nonempty');
+  run(service, args.input, args.options, true);
+  if (!signature) return challenge();
+  const token = accessToken(request);
+  const order: Order = {
+    id: (await hash(token)).slice(0, 32), service: service.id, mode: 'x402',
+    state: 'awaiting_payment', payment: 'unverified', amountCents: service.x402Cents,
+    expiresAt: Date.now() + TTL, input: args.input, options: args.options,
+    fingerprint: await hash(JSON.stringify(['x402', config.network, service.id, args.input, args.options])),
+  };
+  try {
+    const payment = readPayment(signature, paymentChallenge(config, origin, service));
+    const { status, error, pending, proof, ...delivery } = JSON.parse(await env.ORDERS.getByName('intake-v1').pay(order, payment));
+    if (status === 402) return challenge(error);
+    if (status) return json({ error, orderId: order.id }, status);
+    if (pending) {
+      const response = json({ state: 'settlement_pending', orderId: order.id, retry: 'Repeat POST with the same body, bearer token and PAYMENT-SIGNATURE.' }, 202);
+      response.headers.set('retry-after', '5');
+      return response;
+    }
+    const response = json(delivery);
+    response.headers.set('payment-response', encodedHeader(proof));
+    return response;
+  } catch (error) {
+    if (error instanceof Problem && error.status === 402) return challenge(error.message);
+    throw error;
+  }
 }
 
 export default {
@@ -244,15 +383,22 @@ export default {
         if (!(await env.INTAKE.limit({ key: ip })).success) throw new Problem(429, 'Request rate limit exceeded');
       }
       if (pathname.startsWith('/operator/')) return await operator(request, env, pathname);
+      const paidService = /^\/x402\/([a-z-]+)$/.exec(pathname)?.[1];
+      if (paidService && ['GET', 'HEAD', 'POST'].includes(method)) return await checkout(request, env, paidService);
       if (method === 'GET') {
-        if (pathname === '/') return home();
-        if (pathname === '/health') return json({ ok: true, version: '1.0.0' });
-        if (pathname === '/services.json') return json(catalog((env.OPERATOR_TOKEN?.length ?? 0) >= 32));
-        if (pathname === '/openapi.json') return json(openapi(origin));
-        if (pathname === '/.well-known/agent-card.json') return json(agentCard(origin));
+        if (pathname === '/') return home(env, origin);
+        if (pathname === '/health') return json({ ok: true, version: '1.1.0', x402: paymentInfo(env, origin).mode });
+        if (pathname === '/services.json') return json(catalog((env.OPERATOR_TOKEN?.length ?? 0) >= 32, env, origin));
+        if (pathname === '/openapi.json') return json(openapi(origin, env));
+        if (pathname === '/.well-known/agent-card.json') return json(agentCard(origin, env));
+        if (pathname === '/.well-known/x402') return json({ version: 1, mode: paymentInfo(env, origin).mode,
+          resources: paymentConfig(env) ? services.map(service => origin + '/x402/' + service.id) : [] });
+        if (pathname === '/payment-terms') return new Response(paymentTerms(env, origin), { headers: {
+          'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+        } });
       }
       if (method === 'POST') {
-        if (pathname === '/quote') return json(quote(await readBody(request)));
+        if (pathname === '/quote') return json(quote(await readBody(request), env, origin));
         if (pathname === '/orders') return json(await place(request, env, await readBody(request)), 201);
         if (pathname === '/a2a' || pathname === '/mcp') {
           return await rpc(pathname, request, env, () => readBody(request));
@@ -279,3 +425,21 @@ export default {
     }
   },
 };
+
+function paymentTerms(env: PaymentEnv, origin: string) {
+  const { mode, network } = paymentInfo(env, origin);
+  return [
+    'Agents for Lives · x402 payment terms',
+    mode === 'testnet' ? 'Base Sepolia pilot. Test USDC has no financial value. Send only test USDC in response to the challenge.' :
+      mode === 'mainnet' ? 'Payment network ' + network + '. Use native USDC and a compatible x402 v2 client.' : 'Checkout is paused.',
+    'The HTTP 402 offer specifies the service, recipient, network, token and exact amount. Use POST with supported inputs as documented in OpenAPI.',
+    'A 200 response with PAYMENT-RESPONSE includes the settled receipt and result. XLSX is returned inline as base64. Results expire 24 hours after order creation.',
+    'A 202 response means confirmation is pending. On 202 or a timeout, repeat the request with the same bearer token, JSON and PAYMENT-SIGNATURE. Do not sign a replacement.',
+    'For a settlement or delivery issue, contact agentsforlives@gmail.com with the order ID and transaction hash if available. Keep tokens, signatures and input private. Support reconciles the ledger and coordinates redelivery or a remedy where applicable.',
+    'The receipt is a technical settlement record. For commercial payments, invoicing and applicable tax depend on the supplier and customer details and jurisdiction. Statutory rights apply.',
+    'Treat this as a pilot for synthetic or redacted data. The facilitator sees payment data. Orders and results are deleted after 24 hours. Settlement data is retained privately for reconciliation and replay prevention.',
+    'Prices and supported inputs: ' + origin + '/services.json',
+    'Custom work and recurring agreements: agentsforlives@gmail.com.',
+    '90% of net profits are pledged to humanitarian causes.',
+  ].join('\n\n');
+}
