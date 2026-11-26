@@ -45,18 +45,21 @@ async function rpc(endpoint, method, params, token, headers) {
   return request(endpoint, { token, headers, body: { jsonrpc: '2.0', id: 1, method, params } });
 }
 
-test('discovery publishes the callable A2A card, OpenAPI and 3 services', async () => {
+test('discovery publishes the callable A2A card, OpenAPI and the data and quality services', async () => {
   const health = await (await request('/health')).json();
   assert.equal(health.ok, true);
   assert.match(await (await request('/')).text(), /Run free demo/);
   const catalog = await (await request('/services.json')).json();
-  assert.equal(catalog.services.filter(service => service.execution === 'worker').length, 3);
+  assert.equal(catalog.services.filter(service => service.execution === 'worker').length, 8);
   const card = await (await request('/.well-known/agent-card.json')).json();
   assert.deepEqual(card.supportedInterfaces, [{ url: 'http://localhost/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }]);
-  assert.equal(card.skills.length, 3);
+  assert.equal(card.skills.length, 8);
+  assert.equal(catalog.services.filter(service => service.category === 'ai-quality-control').length, 5);
+  assert.match(await (await request('/ai-quality-control')).text(), /FullAudit/);
   const api = await (await request('/openapi.json')).json();
   assert.equal(api.openapi, '3.1.0');
   assert.ok(api.paths['/orders/{id}/result'].get.security);
+  assert.deepEqual(api.paths['/x402/fullaudit'].post.requestBody.content['application/json'].schema.required, ['input', 'options']);
 });
 
 test('three services deliver and record demo acceptance with zero payment', async () => {

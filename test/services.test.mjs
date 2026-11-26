@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
-import { run, serviceFor } from '../src/services.ts';
+import { qualityExamples, run, serviceFor } from '../src/services.ts';
 
 test('CSV Preflight uses logical rows, preserves keys and reports data defects', () => {
   const csv = '\ufeffid,name\r\n0001,"Ada, A."\r\n0001,"Ada, A."\r\n0001,"new\nname"\r\n0002\r\n';
@@ -29,6 +29,46 @@ test('JSON validation distinguishes broken syntax and inherited keys', () => {
   assert.deepEqual(run(service, '{"id":null}', { required: ['id', 'constructor'] }).data,
     { valid: false, syntaxValid: true, missingKeys: ['constructor'] });
   assert.equal(run(service, '{"id":"0001"}', { required: ['id'] }).data.valid, true);
+});
+
+test('DataCheck reconciles exact decimals and reports row defects with evidence', () => {
+  const service = serviceFor('datacheck');
+  const csv = 'id,net,tax,total\n001,0.1,0.2,0.3\n001,0.1,0.2,0.3\n' +
+    '001,999999999999999999.123456,-0.000001,999999999999999999.123455\n' +
+    '002,10,2.10,12\n003,3,,3';
+  const options = { key: 'id', reconcile: [{ total: 'total', addends: ['net', 'tax'] }] };
+  const result = run(service, csv, options).data;
+  assert.equal(result.status, 'FAIL');
+  const controls = Object.fromEntries(result.controls.map(control => [control.id, control]));
+  assert.equal(controls.arithmetic.examined, 4);
+  assert.deepEqual(controls.arithmetic.findings.map(({ code, evidence }) => [code, evidence]), [
+    ['arithmetic_mismatch', { row: 5, ruleIndex: 0, totalColumn: 4 }],
+    ['invalid_decimal', { row: 6, ruleIndex: 0, columns: [3] }],
+  ]);
+  assert.equal(controls.duplicate.findings[0].evidence.firstRow, 2);
+  assert.equal(controls.conflicting_key.findings[0].evidence.row, 4);
+  assert.equal(run(service, 'id,net\n001,2').data.status, 'INCONCLUSIVE');
+  for (const addends of [['net', 'net'], ['missing'], ['total'], []]) {
+    assert.throws(() => run(service, csv, { reconcile: [{ total: 'total', addends }] }, true), { status: 400 });
+  }
+});
+
+test('quality reports expose locations without reproducing source values', () => {
+  for (const [id, expected] of Object.entries({ datacheck: 'FAIL', securitycheck: 'WARNING',
+    outputcheck: 'FAIL', privacycheck: 'WARNING', fullaudit: 'FAIL' })) {
+    const { input, options } = qualityExamples[id];
+    const audit = run(serviceFor(id), input, options).data;
+    assert.equal(audit.status, expected);
+    assert.match(audit.auditId, /^[a-f0-9-]{36}$/);
+    assert.ok(Number.isFinite(Date.parse(audit.auditedAt)));
+    assert.equal(audit.engineVersion, '1.0.0');
+    assert.doesNotMatch(JSON.stringify(audit), /example\.invalid|12\.00|ignore previous/);
+    assert.ok(audit.controls.some(control => control.findings.length));
+  }
+  const output = serviceFor('outputcheck');
+  assert.equal(run(output, '["2026-02-30"]', { schema: { type: 'array', items: { type: 'string', format: 'date' } } }).data.status, 'FAIL');
+  assert.throws(() => run(output, '"sample"', { schema: { type: 'string', pattern: 'forbidden' } }), { status: 400 });
+  assert.equal(run(serviceFor('securitycheck'), '  ').data.status, 'INCONCLUSIVE');
 });
 
 test('Calendar demo makes a real XLSX with date cells, review flags and inert formula text', async () => {

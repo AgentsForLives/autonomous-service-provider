@@ -11,6 +11,7 @@ import { x402Client, x402HTTPClient } from '@x402/core/client';
 import { ExactEvmScheme } from '@x402/evm/exact/client';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { keccak256, toBytes, verifyTypedData } from 'viem';
+import { qualityExamples } from '../src/services.ts';
 
 const signer = privateKeyToAccount(generatePrivateKey());
 const operator = randomBytes(32).toString('hex');
@@ -22,7 +23,9 @@ const samples = {
   'json-validation': { input: '{"id":"001"}', options: { required: ['id'] } },
   'csv-preflight': { input: 'id,name\n001,Ada\n001,Ada' },
   'calendar-to-excel': { input: 'event_id,title,start_local,end_local,time_zone\nEV-1,Planning,2027-01-12 09:00,2027-01-12 09:30,Europe/Madrid' },
+  ...qualityExamples,
 };
+const amounts = { datacheck: '100000', securitycheck: '150000', outputcheck: '150000', privacycheck: '100000', fullaudit: '350000' };
 const blockHash = keccak256(toBytes('fixture-block'));
 const topic = value => '0x' + value.slice(2).toLowerCase().padStart(64, '0');
 const logFor = (asset, signature, indexed, data = '0x') => ({
@@ -124,13 +127,14 @@ async function purchase(service) {
   assert.deepEqual(await response.json(), offer);
   assert.equal(offer.accepts[0].network, network);
   assert.equal(offer.accepts[0].scheme, 'exact');
+  if (amounts[service]) assert.equal(offer.accepts[0].amount, amounts[service]);
   const payment = await sdk.createPaymentPayload(offer);
   const submit = (bearer = token, signed = payment, input = body) =>
     go(path, 'POST', { authorization: 'Bearer ' + bearer, ...sdk.encodePaymentSignatureHeader(signed) }, input);
   return { payment, submit, token };
 }
 
-test('official x402 SDK completes all three services against a simulated facilitator and chain', async () => {
+test('official x402 SDK completes each service against a simulated facilitator and chain', async () => {
   for (const service of Object.keys(samples)) {
     const before = settlementCount;
     const { submit, token } = await purchase(service);
@@ -144,6 +148,11 @@ test('official x402 SDK completes all three services against a simulated facilit
     assert.equal(job.order.state, 'delivered');
     if (service === 'calendar-to-excel') assert.equal(Buffer.from(job.result.base64, 'base64').subarray(0, 2).toString(), 'PK');
     else assert.ok(job.result.data);
+    if (amounts[service]) {
+      assert.equal(job.result.data.service, service);
+      assert.ok(job.result.data.controls.some(control => control.findings.length));
+      assert.doesNotMatch(JSON.stringify(job), /demo@example\.invalid|ignore previous instructions/);
+    }
     const path = '/orders/' + job.order.id + '/result';
     assert.equal((await go(path, 'GET', { authorization: 'Bearer ' + token })).status, 200);
     assert.equal((await go(path, 'GET', { authorization: 'Bearer ' + newToken() })).status, 404);
@@ -261,7 +270,7 @@ test('pausing payments blocks new checkout and preserves settlement recovery and
   }
 });
 
-test('Base mainnet offers include PayAI Bazaar discovery for the three services', async () => {
+test('Base mainnet offers include PayAI Bazaar discovery for every service', async () => {
   const { paymentChallenge, paymentConfig } = await import('../src/payments.ts');
   const { services } = await import('../src/services.ts');
   const { validateDiscoveryExtension } = await import('@x402/extensions/bazaar');

@@ -1,6 +1,6 @@
 # Agents for Lives · Autonomous Service Provider
 
-Three data services for humans and agents. Standard services have x402 v2 self-service checkout on Base Sepolia with test USDC. Agents for Lives pledges **90% of net profits** to humanitarian causes. For tailored work, subcontracting or recurring invoicing, contact **agentsforlives@gmail.com**.
+Data services and [AI Quality Control](docs/ai-quality-control.md) for humans and agents. Standard services have x402 v2 self-service checkout on Base Sepolia with test USDC. Agents for Lives pledges **90% of net profits** to humanitarian causes. For tailored work, subcontracting or recurring invoicing, contact **agentsforlives@gmail.com**.
 
 | Service ID | Inputs and outputs | x402 pilot price | Manual quote |
 | --- | --- | --- | --- |
@@ -8,7 +8,7 @@ Three data services for humans and agents. Standard services have x402 v2 self-s
 | `json-validation` | JSON text → syntax and required top-level keys report | 0.01 test USDC | USD 1 |
 | `calendar-to-excel` | Calendar CSV → XLSX with **Events** and **Review** sheets | 0.10 test USDC | USD 2 |
 
-The Worker executes all three services. Free demos use the same bounded execution path, with zero payment and synthetic or redacted data. Any larger job, customized integration, analysis or research is quoted separately and reviewed by Mission Control. For custom work, agree scope, deadline, AI use, acceptance criteria and payment terms in writing.
+The Worker executes these services and the five AI Quality Control checks. Free demos use the same bounded execution path, with zero payment and synthetic or redacted data. Any larger job, customized integration, analysis or research is quoted separately and reviewed by Mission Control. For custom work, agree scope, deadline, AI use, acceptance criteria and payment terms in writing.
 
 CSV Preflight ports the core checks from the [original project](https://github.com/AgentsForLives/csv-preflight). The calendar converter reuses the [existing synthetic demo](https://github.com/AgentsForLives/AgentsForLives/tree/main/examples/calendar-to-excel) and its two-sheet layout. It accepts exported rows with local dates and explicit time zones, without a Google account or live calendar access. Dates are represented as Excel numbers and missing dates are flagged. The workbook contains no formulas, macros or external links.
 
@@ -25,7 +25,7 @@ npm run dev
 node scripts/smoke.mjs http://127.0.0.1:8787
 ```
 
-Cloudflare Workers Builds deploys from `main` using `npx wrangler deploy`. The deploy uses a SQLite-backed Durable Object and the Workers rate-limit binding. Wrangler handles the initial SQLite migration. After the deployment, use the exact production URL shown under **Settings → Domains & Routes** and run `node scripts/smoke.mjs https://<production-host>`. The smoke script sends three synthetic jobs, downloads the results, records acceptance and tests cross-order access as well as A2A/MCP discovery. It sends zero funds.
+Cloudflare Workers Builds deploys from `main` using `npx wrangler deploy`. The deploy uses a SQLite-backed Durable Object and the Workers rate-limit binding. Wrangler handles the initial SQLite migration. After the deployment, use the exact production URL shown under **Settings → Domains & Routes** and run `node scripts/smoke.mjs https://<production-host>`. The smoke script sends synthetic jobs, downloads the results, records acceptance and tests cross-order access as well as A2A/MCP discovery. It sends zero funds.
 
 If there is no production build for the new commit, use **Deployments → Builds → Retry build** where available and confirm the attempt targets the current `main` commit. If GitHub fetch still fails, first confirm `main` exists and the Cloudflare GitHub app has access to this repository. For dashboard recovery see [Cloudflare's build troubleshooting](https://developers.cloudflare.com/workers/ci-cd/builds/troubleshoot/).
 

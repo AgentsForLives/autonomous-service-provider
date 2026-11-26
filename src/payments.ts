@@ -1,5 +1,6 @@
 import { declareDiscoveryExtension } from '@x402/extensions/bazaar';
-import { object, Problem, type Service } from './services.ts';
+import { object, Problem, qualityExamples, type Service } from './services.ts';
+import { isQuality } from './quality.ts';
 
 export const receivingAddress = '0x17CD0861f8c081c310c15C79717D89589013cD24';
 const base = {
@@ -40,7 +41,7 @@ export function paymentInfo(env: PaymentEnv, origin: string) {
   };
 }
 
-const discoveryExamples: Record<Service['id'], string> = {
+const discoveryExamples = {
   'csv-preflight': 'id,name\n001,Ada',
   'json-validation': '{"id":"001"}',
   'calendar-to-excel': 'event_id,title,start_local,end_local,time_zone\nEV-1,Planning,2027-01-12 09:00,2027-01-12 09:30,Europe/Madrid',
@@ -48,7 +49,7 @@ const discoveryExamples: Record<Service['id'], string> = {
 
 function discoveryFor(service: Service) {
   const { bazaar } = declareDiscoveryExtension({
-    input: { input: discoveryExamples[service.id] }, bodyType: 'json',
+    input: isQuality(service.id) ? qualityExamples[service.id] : { input: discoveryExamples[service.id] }, bodyType: 'json',
     inputSchema: {
       properties: { input: { type: 'string' }, options: { type: 'object' } },
       required: ['input'],

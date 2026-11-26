@@ -17,8 +17,13 @@ const card = await (await call('/.well-known/agent-card.json')).json();
 assert.equal(card.supportedInterfaces[0].url, new URL('/a2a', base).href);
 assert.equal(card.supportedInterfaces[0].protocolVersion, '1.0');
 const catalog = await (await call('/services.json')).json();
-assert.equal(catalog.services.length, 3);
-assert.equal((await (await call('/openapi.json')).json()).openapi, '3.1.0');
+const spec = await (await call('/openapi.json')).json();
+assert.equal(spec.openapi, '3.1.0');
+const quality = {
+  datacheck: ['100000', 'FAIL'], securitycheck: ['150000', 'WARNING'],
+  outputcheck: ['150000', 'FAIL'], privacycheck: ['100000', 'WARNING'], fullaudit: ['350000', 'FAIL'],
+};
+assert.match(await (await call('/ai-quality-control')).text(), /<h1>AI Quality Control<\/h1>/);
 const samples = {
   'csv-preflight': 'id,name\n0001,Ada\n0001,Ada',
   'json-validation': '{"id":"0001"}',
@@ -46,6 +51,36 @@ for (const [service, input] of Object.entries(samples)) {
   assert.equal((await accepted.json()).state, 'accepted');
   console.log(service + ': demo accepted, 0 USD, ' + order.id);
 }
+const elapsed = [];
+for (const [service, [amount, status]] of Object.entries(quality)) {
+  const listing = catalog.services.find(candidate => candidate.id === service);
+  assert.equal(listing.category, 'ai-quality-control');
+  assert.equal(listing.checkout.amountAtomic, amount);
+  assert.ok(card.skills.find(skill => skill.id === service));
+  assert.ok(spec.paths['/x402/' + service].post.requestBody);
+  const token = randomBytes(32).toString('hex');
+  const started = performance.now();
+  const submit = await call('/orders', { method: 'POST', body: { service, ...listing.example }, token });
+  assert.equal(submit.status, 201);
+  const order = await submit.json();
+  assert.equal(order.payment, 'simulation');
+  const result = await call('/orders/' + order.id + '/result', { token });
+  const audit = await result.json();
+  assert.equal(audit.status, status);
+  assert.equal(audit.service, service);
+  assert.ok(audit.controls.some(control => control.findings.length));
+  elapsed.push(Math.round(performance.now() - started));
+  if (listing.checkout.mode === 'testnet' && !listing.checkout.paused) {
+    const challenge = await call('/x402/' + service, { method: 'POST', body: listing.example });
+    assert.equal(challenge.status, 402);
+    assert.ok(challenge.headers.get('payment-required'));
+    const { accepts: [offer] } = await challenge.json();
+    assert.equal(offer.network, 'eip155:84532');
+    assert.equal(offer.amount, amount);
+  }
+  console.log(service + ': ' + audit.status + ', ' + elapsed.at(-1) + ' ms demo round-trip');
+}
+console.log('Quality demos + report retrieval, ms: ' + JSON.stringify(elapsed));
 const a2a = await call('/a2a', { method: 'POST', headers: { 'A2A-Version': '1.0' }, body: {
   jsonrpc: '2.0', id: 1, method: 'SendMessage',
   params: { message: { messageId: 'synthetic-quote', role: 'ROLE_USER',

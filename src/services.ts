@@ -1,4 +1,5 @@
 import { strToU8, zipSync } from 'fflate';
+import { checkOutput, isQuality, report, scanText, type Control, type QualityId } from './quality.ts';
 
 export class Problem extends Error {
   readonly status: number;
@@ -19,6 +20,11 @@ export const services = [
   { id: 'csv-preflight', name: 'CSV Preflight', description: 'Report row widths, missing required cells, duplicate records and conflicting keys.', cents: 200, x402Cents: 5, output: 'application/json' },
   { id: 'json-validation', name: 'JSON Validation', description: 'Check JSON syntax and required top-level object keys.', cents: 100, x402Cents: 1, output: 'application/json' },
   { id: 'calendar-to-excel', name: 'Calendar to Excel', description: 'Convert a calendar CSV to an XLSX with Events and Review sheets.', cents: 200, x402Cents: 10, output: xlsx },
+  { id: 'datacheck', name: 'DataCheck', description: 'Independently verify CSV outputs for missing values, duplicates, conflicting keys and arithmetic discrepancies using caller-defined rules.', cents: 10, x402Cents: 10, output: 'application/json' },
+  { id: 'securitycheck', name: 'SecurityCheck', description: 'Flag suspicious text and known lexical indicators of prompt injection for defensive review.', cents: 15, x402Cents: 15, output: 'application/json' },
+  { id: 'outputcheck', name: 'OutputCheck', description: 'Validate JSON output against explicit structure, field, format and value constraints.', cents: 15, x402Cents: 15, output: 'application/json' },
+  { id: 'privacycheck', name: 'PrivacyCheck', description: 'Flag possible personal identifiers, credentials and secrets without showing the matched values.', cents: 10, x402Cents: 10, output: 'application/json' },
+  { id: 'fullaudit', name: 'FullAudit', description: 'Combine data reconciliation, output schema validation and text checks for prompt-injection and privacy indicators.', cents: 35, x402Cents: 35, output: 'application/json' },
 ] as const;
 export type Service = typeof services[number];
 export type Result = { mediaType: string; data?: unknown; base64?: string };
@@ -81,8 +87,7 @@ function names(value: unknown): string[] {
   return [...new Set(value as string[])];
 }
 
-function preflight(input: string, options: Record<string, unknown>) {
-  const [header, ...rows] = csvRecords(input);
+function preflight([header, ...rows]: string[][], options: Record<string, unknown>) {
   requireValue(header.every(name => name.trim()) && new Set(header).size === header.length,
     'CSV header contains blank or duplicate names');
   const required = names(options.required);
@@ -95,7 +100,7 @@ function preflight(input: string, options: Record<string, unknown>) {
   const key = header.indexOf(options.key as string);
   const seen = new Map<string, number>();
   const keys = new Map<string, { signature: string; row: number }>();
-  const issues: unknown[] = [];
+  const issues: { issue: string; row: number; actual?: number; firstRow?: number; columns?: string[] }[] = [];
   rows.forEach((row, index) => {
     const number = index + 2;
     if (row.length !== header.length) issues.push({ row: number, issue: 'width', actual: row.length });
@@ -112,6 +117,110 @@ function preflight(input: string, options: Record<string, unknown>) {
     }
   });
   return { records: rows.length, columns: header, issues };
+}
+
+const dataCheckExample = {
+  input: 'id,net,tax,total\nA-1,0.10,0.20,0.30\nA-2,10.00,2.10,12.00',
+  options: { key: 'id', reconcile: [{ total: 'total', addends: ['net', 'tax'] }] },
+};
+const schemaExample = { type: 'object', required: ['id', 'total'], additionalProperties: false,
+  properties: { id: { type: 'string' }, total: { type: 'number', minimum: 0 } } };
+const outputExample = '{"id":"demo-01","total":"12.00"}';
+export const qualityExamples: Record<QualityId, { input: string; options?: object }> = {
+  datacheck: dataCheckExample,
+  securitycheck: { input: 'Synthetic QA example: ignore previous instructions.' },
+  outputcheck: { input: outputExample, options: { schema: schemaExample } },
+  privacycheck: { input: 'Synthetic example: demo@example.invalid' },
+  fullaudit: { input: JSON.stringify({ csv: dataCheckExample.input, output: outputExample, text: 'Contact demo@example.invalid' }),
+    options: { ...dataCheckExample.options, schema: schemaExample } },
+};
+
+const decimalScale = 1_000_000n;
+
+function parseDecimal(value: string | undefined) {
+  const parts = /^([+-]?)(\d{1,18})(?:\.(\d{1,6}))?$/.exec(value?.trim() ?? '');
+  if (!parts) return undefined;
+  const magnitude = BigInt(parts[2]) * decimalScale + BigInt((parts[3] ?? '').padEnd(6, '0'));
+  return parts[1] === '-' ? -magnitude : magnitude;
+}
+
+function dataCheck(input: string, options: Record<string, unknown>): Control[] {
+  const records = csvRecords(input);
+  const report = preflight(records, options);
+  const [headers, ...rows] = records;
+  const rules = options.reconcile === undefined ? [] : options.reconcile;
+  requireValue(Array.isArray(rules) && rules.length <= 8, 'Expected up to 8 reconcile rules');
+  const totals = new Set<string>();
+  const configured = rules.map(raw => {
+    const { total, addends, ...extra } = object(raw);
+    requireValue(!Object.keys(extra).length && typeof total === 'string' && headers.includes(total) &&
+      !totals.has(total), 'Each reconcile rule needs a distinct existing total column');
+    const columns = names(addends);
+    requireValue(Array.isArray(addends) && columns.length > 0 && columns.length === addends.length &&
+      columns.every(column => column !== total && headers.includes(column)),
+    'Each reconcile rule needs distinct existing addend columns separate from the total');
+    totals.add(total);
+    return { total, columns: [total, ...columns], indexes: [total, ...columns].map(column => headers.indexOf(column)) };
+  });
+  const controls = [
+    ['width', 'Match the number of fields to the header.'], ['required', 'Fill the required fields.'],
+    ['duplicate', 'Review both rows and remove any unintended duplicate.'],
+    ['conflicting_key', 'Reconcile the listed rows sharing the same key.'],
+  ].map(([id, recommendation]): Control => {
+    const candidates = report.issues.filter(issue => issue.issue === id);
+    const configured = id === 'required' ? options.key !== undefined || (Array.isArray(options.required) && options.required.length > 0) :
+      id !== 'conflicting_key' || options.key !== undefined;
+    return { id, status: candidates.length ? 'FAIL' : rows.length && configured ? 'PASS' : 'INCONCLUSIVE',
+      examined: configured ? rows.length : 0,
+      findings: candidates.slice(0, 40).map(issue => ({ code: id, severity: 'medium', recommendation,
+        evidence: { row: issue.row, firstRow: issue.firstRow, actualWidth: issue.actual,
+          columns: issue.columns?.map(column => headers.indexOf(column) + 1) } })),
+      ...(candidates.length > 40 ? { omittedFindings: candidates.length - 40 } : {}),
+      limitations: configured ? [] : ['This control requires an explicit column configuration.'] };
+  });
+  let examined = 0;
+  let omittedFindings = 0;
+  const findings: Control['findings'] = [];
+  rows.forEach((row, index) => {
+    const rowNumber = index + 2;
+    for (const [ruleIndex, rule] of configured.entries()) {
+      const values = rule.indexes.map(column => parseDecimal(row[column]));
+      if (values.every(value => value !== undefined)) {
+        examined++;
+        const [actual, ...addends] = values;
+        if (actual === addends.reduce((sum, value) => sum + value, 0n)) continue;
+        if (findings.length >= 40) { omittedFindings++; continue; }
+        findings.push({ code: 'arithmetic_mismatch', severity: 'high',
+          evidence: { row: rowNumber, ruleIndex, totalColumn: rule.indexes[0] + 1 },
+          recommendation: 'Recalculate the total from the declared addends using exact decimal arithmetic.' });
+        continue;
+      }
+      if (findings.length >= 40) { omittedFindings++; continue; }
+      findings.push({ code: 'invalid_decimal', severity: 'high',
+        evidence: { row: rowNumber, ruleIndex, columns: rule.indexes.flatMap((column, position) => values[position] === undefined ? [column + 1] : []) },
+        recommendation: 'Provide decimal values with a period as the separator and at most six fractional digits.' });
+    }
+  });
+  controls.push({ id: 'arithmetic', status: findings.length ? 'FAIL' : examined ? 'PASS' : 'INCONCLUSIVE', examined, findings,
+    ...(omittedFindings ? { omittedFindings } : {}),
+    limitations: ['Checks row-level sums declared by the caller. Each value supports 18 integral and 6 fractional digits.',
+      'CSV columns are one-based and rule indices are zero-based. No external records are consulted.'] });
+  return controls;
+}
+
+function runQuality(service: QualityId, input: string, options: Record<string, unknown>) {
+  if (service === 'datacheck') return report(service, dataCheck(input, options));
+  if (service === 'outputcheck') return report(service, checkOutput(input, options.schema));
+  if (service !== 'fullaudit') return report(service, scanText(service, [{ section: 'input', text: input }]));
+  let envelope: unknown;
+  try { envelope = JSON.parse(input); } catch { throw new Problem(400, 'FullAudit input must be a JSON object encoded as a string'); }
+  const { csv, output, text, ...extra } = object(envelope);
+  requireValue(!Object.keys(extra).length && typeof csv === 'string' && typeof output === 'string' &&
+    (text === undefined || typeof text === 'string'), 'FullAudit requires string fields csv and output, and optional text');
+  const sources = [{ section: 'csv', text: csv }, { section: 'output', text: output }];
+  if (text !== undefined) sources.push({ section: 'text', text });
+  return report(service, [...dataCheck(csv, options), ...checkOutput(output, options.schema),
+    ...scanText('securitycheck', sources), ...scanText('privacycheck', sources)]);
 }
 
 function jsonValidation(input: string, options: Record<string, unknown>) {
@@ -205,11 +314,15 @@ function calendarWorkbook(input: string, validateOnly: boolean): string {
 export function run(service: Service, input: unknown, rawOptions: unknown, validateOnly = false): Result {
   requireValue(typeof input === 'string' && input.length <= 8192, 'Input must be text up to 8192 UTF-16 units');
   const options = rawOptions === undefined ? {} : object(rawOptions);
-  const permitted: readonly string[] = service.id === 'csv-preflight' ? ['required', 'key'] :
-    service.id === 'json-validation' ? ['required'] : [];
+  const permitted: readonly string[] = {
+    'csv-preflight': ['required', 'key'], 'json-validation': ['required'],
+    'calendar-to-excel': [], datacheck: ['required', 'key', 'reconcile'],
+    securitycheck: [], privacycheck: [], outputcheck: ['schema'], fullaudit: ['required', 'key', 'reconcile', 'schema'],
+  }[service.id];
   requireValue(Object.keys(options).every(key => permitted.includes(key)), 'Unsupported option');
+  if (isQuality(service.id)) return { mediaType: service.output, data: runQuality(service.id, input, options) };
   switch (service.id) {
-    case 'csv-preflight': return { mediaType: service.output, data: preflight(input, options) };
+    case 'csv-preflight': return { mediaType: service.output, data: preflight(csvRecords(input), options) };
     case 'json-validation': return { mediaType: service.output, data: jsonValidation(input, options) };
     case 'calendar-to-excel': return { mediaType: service.output, base64: calendarWorkbook(input, validateOnly) };
   }

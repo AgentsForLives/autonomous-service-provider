@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { object, Problem, requireValue, run, serviceFor, services, xlsx } from './services.ts';
+import { isQuality } from './quality.ts';
 import { agentCard, catalog, home, openapi, rpc } from './interfaces.ts';
 import { confirm, encodedHeader, firstBlock, newPaymentsPaused, paymentChallenge, paymentConfig, paymentInfo, readPayment,
   recoverTransaction, settle, verify, type Payment, type PaymentEnv, type Proof } from './payments.ts';
@@ -17,6 +18,7 @@ type Order = {
   input?: string;
   options?: unknown;
   result?: ReturnType<typeof run>;
+  pendingResult?: ReturnType<typeof run>;
   receipt?: string;
 };
 type Intent = { authorization: string; payload_hash: string; first_block: number; transaction_hash: string | null };
@@ -62,7 +64,7 @@ async function readBody(request: Request) {
   catch { throw new Problem(400, 'Invalid UTF-8 JSON body'); }
 }
 
-function publicOrder({ fingerprint: _fingerprint, input: _input, options: _options, result: _result,
+function publicOrder({ fingerprint: _fingerprint, input: _input, options: _options, result: _result, pendingResult: _pending,
   receipt: _receipt, ...visible }: Order) {
   const contact = visible.mode === 'demo' || visible.mode === 'x402' ? undefined : {
     email: 'agentsforlives@gmail.com', subject: '[AFL REQUEST] ' + visible.id,
@@ -149,7 +151,8 @@ export class OrderBook extends DurableObject<Bindings> {
       const delivered = this.ctx.storage.transactionSync(() => {
         const saved = this.load(order.id);
         if (!saved) throw new Problem(410, 'Order expired. Contact support with the order ID.');
-        saved.result = run(serviceFor(saved.service), saved.input, saved.options);
+        saved.result = saved.pendingResult ?? run(serviceFor(saved.service), saved.input, saved.options);
+        delete saved.pendingResult;
         delete saved.input;
         delete saved.options;
         saved.payment = config.testnet ? 'testnet_settled' : 'verified';
@@ -207,7 +210,8 @@ export class OrderBook extends DurableObject<Bindings> {
       const used = quota?.day === day ? quota.used : 0;
       if (used >= 200) throw new Problem(429, 'Daily order limit reached');
       if (order.mode === 'demo') {
-        order.result = run(serviceFor(order.service), order.input, order.options);
+        order.result = order.pendingResult ?? run(serviceFor(order.service), order.input, order.options);
+        delete order.pendingResult;
         delete order.input;
         delete order.options;
       }
@@ -235,7 +239,8 @@ export class OrderBook extends DurableObject<Bindings> {
       if (this.sql.exec('SELECT 1 FROM receipts WHERE receipt = ?', command.receipt).toArray().length) {
         throw new Problem(409, 'Receipt already recorded');
       }
-      order.result = run(serviceFor(order.service), order.input, order.options);
+      order.result = order.pendingResult ?? run(serviceFor(order.service), order.input, order.options);
+      delete order.pendingResult;
       delete order.input;
       delete order.options;
       order.payment = 'verified';
@@ -279,15 +284,17 @@ export async function place(request: Request, env: Bindings, body: unknown) {
   const service = mode === 'handoff' ? (requireValue(args.service === 'custom', 'Use service custom for handoff'), null) : serviceFor(args.service);
   requireValue(typeof input === 'string' && input.length > 0 && input.length <= (mode === 'handoff' ? 1000 : 8192), 'Invalid input length');
   if (mode === 'paid' && (env.OPERATOR_TOKEN?.length ?? 0) < 32) throw new Problem(503, 'Paid API intake is paused. Email agentsforlives@gmail.com to agree a pilot.');
-  if (mode === 'paid' && service) run(service, input, options, true);
+  const quality = service && isQuality(service.id);
+  if (mode === 'paid' && service && !quality) run(service, input, options, true);
   if (mode === 'handoff') requireValue(options === undefined, 'Handoff does not accept options');
   const order: Order = {
-    id: (await hash(token)).slice(0, 32), service: service?.id ?? 'custom', mode, input, options,
+    id: (await hash(token)).slice(0, 32), service: service?.id ?? 'custom', mode,
+    ...(quality ? { pendingResult: run(service, input, options) } : { input, options }),
     state: mode === 'demo' ? 'delivered' : mode === 'paid' ? 'awaiting_payment' : 'awaiting_review',
     amountCents: mode === 'demo' ? 0 : service?.cents ?? null,
     payment: mode === 'demo' ? 'simulation' : mode === 'paid' ? 'unverified' : 'by_agreement',
     expiresAt: Date.now() + TTL,
-    fingerprint: await hash(JSON.stringify([mode, args.service, input, options])),
+    fingerprint: await hash(JSON.stringify([...(quality ? [token] : []), mode, args.service, input, options])),
   };
   return publicOrder(await command(env, { kind: 'create', order }) as Order);
 }
@@ -349,14 +356,16 @@ async function checkout(request: Request, env: Bindings, serviceId: string) {
   const args = object(await readBody(request));
   requireValue(Object.keys(args).every(key => key === 'input' || key === 'options'), 'Unsupported checkout field');
   requireValue(typeof args.input === 'string' && args.input.length > 0, 'Input must be nonempty');
-  run(service, args.input, args.options, true);
+  const result = run(service, args.input, args.options, true);
   if (!signature) return challenge();
   const token = accessToken(request);
+  const quality = isQuality(service.id);
   const order: Order = {
     id: (await hash(token)).slice(0, 32), service: service.id, mode: 'x402',
     state: 'awaiting_payment', payment: 'unverified', amountCents: service.x402Cents,
-    expiresAt: Date.now() + TTL, input: args.input, options: args.options,
-    fingerprint: await hash(JSON.stringify(['x402', config.network, service.id, args.input, args.options])),
+    expiresAt: Date.now() + TTL,
+    ...(quality ? { pendingResult: result } : { input: args.input, options: args.options }),
+    fingerprint: await hash(JSON.stringify([...(quality ? [token] : []), 'x402', config.network, service.id, args.input, args.options])),
   };
   try {
     const payment = readPayment(signature, paymentChallenge(config, origin, service));
@@ -394,7 +403,8 @@ export default {
       if (paidService && ['GET', 'HEAD', 'POST'].includes(method)) return await checkout(request, env, paidService);
       if (method === 'GET') {
         if (pathname === '/') return home(env, origin);
-        if (pathname === '/health') return json({ ok: true, version: '1.1.0', x402: paymentInfo(env, origin).mode });
+        if (pathname === '/health') return json({ ok: true, version: '1.2.0', x402: paymentInfo(env, origin).mode });
+        if (pathname === '/ai-quality-control') return home(env, origin, true);
         if (pathname === '/services.json') return json(catalog((env.OPERATOR_TOKEN?.length ?? 0) >= 32, env, origin));
         if (pathname === '/openapi.json') return json(openapi(origin, env));
         if (pathname === '/.well-known/agent-card.json') return json(agentCard(origin, env));
@@ -445,6 +455,7 @@ function paymentTerms(env: PaymentEnv, origin: string) {
     'For a settlement or delivery issue, contact agentsforlives@gmail.com with the order ID and transaction hash if available. Keep tokens, signatures and input private. Support reconciles the ledger and coordinates redelivery or a remedy where applicable.',
     'The receipt is a technical settlement record. For commercial payments, invoicing and applicable tax depend on the supplier and customer details and jurisdiction. Statutory rights apply.',
     'Treat this as a pilot for synthetic or redacted data. The facilitator sees payment data. Orders and results are deleted after 24 hours. Settlement data is retained privately for reconciliation and replay prevention.',
+    'AI Quality Control processes raw content in request memory. Its order record stores only audit metadata and positional findings for 24 hours. Reports omit source excerpts and detected credentials.',
     'Prices and supported inputs: ' + origin + '/services.json',
     'Custom work and recurring agreements: agentsforlives@gmail.com.',
     '90% of net profits are pledged to humanitarian causes.',

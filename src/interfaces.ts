@@ -1,5 +1,6 @@
 import { getOrder, json, place, quote } from './index.ts';
-import { object, Problem, requireValue, services, xlsx } from './services.ts';
+import { object, Problem, qualityExamples, requireValue, services, xlsx } from './services.ts';
+import { engineVersion, isQuality } from './quality.ts';
 import { paymentInfo, receivingAddress, type PaymentEnv } from './payments.ts';
 
 type Env = Parameters<typeof place>[1];
@@ -17,19 +18,45 @@ const inputSchema = {
     input: { type: 'string', maxLength: 8192 },
     options: { type: 'object', properties: {
       required: { type: 'array', items: { type: 'string' } }, key: { type: 'string' },
+      reconcile: { type: 'array', maxItems: 8, items: { type: 'object', additionalProperties: false,
+        required: ['total', 'addends'], properties: {
+          total: { type: 'string' }, addends: { type: 'array', minItems: 1, maxItems: 31, uniqueItems: true, items: { type: 'string' } },
+        } } },
+      schema: { type: 'object', description: 'Bounded schema subset. Required for OutputCheck and FullAudit.' },
     }, additionalProperties: false },
   },
 };
 const quoteSchema = { type: 'object', required: ['service'], properties: { service: inputSchema.properties.service } };
 const idSchema = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: '^[a-f0-9]{32}$' } } };
+const auditStatuses = ['PASS', 'WARNING', 'FAIL', 'INCONCLUSIVE'];
+const auditSchema = {
+  type: 'object', required: ['auditId', 'auditedAt', 'engineVersion', 'service', 'status', 'controls', 'limitations'],
+  properties: {
+    auditId: { type: 'string', format: 'uuid' }, auditedAt: { type: 'string', format: 'date-time' },
+    engineVersion: { type: 'string' }, service: { enum: serviceIds.filter(isQuality) },
+    status: { enum: auditStatuses }, limitations: { type: 'array', items: { type: 'string' } },
+    controls: { type: 'array', items: { type: 'object', required: ['id', 'status', 'examined', 'findings', 'limitations'],
+      properties: {
+        id: { type: 'string' }, status: { enum: auditStatuses }, examined: { type: 'integer', minimum: 0 },
+        omittedFindings: { type: 'integer', minimum: 1 }, limitations: { type: 'array', items: { type: 'string' } },
+        findings: { type: 'array', items: { type: 'object', required: ['code', 'severity', 'evidence', 'recommendation'],
+          properties: { code: { type: 'string' }, severity: { enum: ['low', 'medium', 'high'] },
+            evidence: { type: 'object' }, recommendation: { type: 'string' } } } },
+      },
+    } },
+  },
+};
 
 export function catalog(paidApi: boolean, env: PaymentEnv, origin: string) {
   const checkout = paymentInfo(env, origin);
   return {
     provider: 'Agents for Lives', currency: 'USD', contact, pledge, paidApi,
     limits: { requestBytes: 16384, inputCodeUnits: 8192, retentionHours: 24, dailyOrders: 200 },
+    qualityControl: { url: origin + '/ai-quality-control', engineVersion, retention: 'Derived reports only',
+      limits: { requestsPerMinutePerIp: 40, schemaDepth: 8, schemaNodes: 64, csvDataRows: 200, csvColumns: 32 } },
     services: services.map(({ cents, x402Cents, ...service }) => ({
       ...service, execution: 'worker', priceCents: cents, demoPriceCents: 0,
+      ...(isQuality(service.id) ? { category: 'ai-quality-control', example: qualityExamples[service.id] } : {}),
       checkout: { ...checkout, url: origin + '/x402/' + service.id, amountAtomic: String(x402Cents * 10000), currency: 'USDC' },
     })),
     customWork: { execution: 'mission_control_review', price: 'by_quote', contact, initialData: 'Synthetic or redacted scope only' },
@@ -45,7 +72,7 @@ export function catalog(paidApi: boolean, env: PaymentEnv, origin: string) {
 
 export function agentCard(origin: string, env: PaymentEnv) {
   return {
-    name: 'Agents for Lives', description: 'CSV audits, JSON validation and calendar-to-Excel conversion. ' + pledge,
+    name: 'Agents for Lives', description: 'Independent checks of AI-generated data, CSV audits, JSON validation and calendar-to-Excel conversion. ' + pledge,
     provider: { organization: 'Agents for Lives', url: project }, version: '1.0.0',
     supportedInterfaces: [{ url: origin + '/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }],
     securityRequirements: [{ schemes: { orderToken: { list: [] } } }],
@@ -74,6 +101,13 @@ export function openapi(origin: string, env: PaymentEnv) {
   });
   const checkout = paymentInfo(env, origin);
   const checkoutPaths = Object.fromEntries(services.map(service => {
+    const quality = isQuality(service.id);
+    const needsSchema = service.id === 'outputcheck' || service.id === 'fullaudit';
+    const fields = service.id === 'outputcheck' ? ['schema'] : service.id === 'fullaudit' ? ['required', 'key', 'reconcile', 'schema'] :
+      service.id === 'datacheck' ? ['required', 'key', 'reconcile'] : [];
+    const options = quality ? { ...inputSchema.properties.options,
+      properties: Object.fromEntries(Object.entries(inputSchema.properties.options.properties).filter(([key]) => fields.includes(key))),
+      ...(needsSchema ? { required: ['schema'] } : {}) } : inputSchema.properties.options;
     const challenge = { description: 'x402 v2 payment challenge', headers: { 'PAYMENT-REQUIRED': { schema: { type: 'string', contentEncoding: 'base64' } } } };
     return ['/x402/' + service.id, {
       get: { summary: 'Read payment requirements', responses: { 402: challenge, 503: { description: 'Checkout paused' } } },
@@ -81,11 +115,16 @@ export function openapi(origin: string, env: PaymentEnv) {
         summary: service.name + ' via x402', description: 'On retry, keep the body, order bearer token and payment signature. XLSX results are base64 encoded.',
         security: [{}, ...orderSecurity],
         'x-payment-info': { ...checkout, protocols: ['x402'], price: { mode: 'fixed', currency: 'USD', amount: (service.x402Cents / 100).toFixed(2) } },
-        requestBody: body({ type: 'object', required: ['input'], additionalProperties: false,
-          properties: { input: inputSchema.properties.input, options: inputSchema.properties.options } }),
+        requestBody: body({ type: 'object', required: needsSchema ? ['input', 'options'] : ['input'], additionalProperties: false,
+          properties: { input: inputSchema.properties.input, options },
+          ...(quality ? { examples: [qualityExamples[service.id]] } : {}) }),
         parameters: [{ in: 'header', name: 'PAYMENT-SIGNATURE', description: 'Required on paid retry, with Authorization Bearer', schema: { type: 'string', contentEncoding: 'base64' } }],
         responses: {
-          200: { description: 'Settled and delivered', headers: { 'PAYMENT-RESPONSE': { schema: { type: 'string', contentEncoding: 'base64' } } }, content: content({ type: 'object' }) },
+          200: { description: 'Settled and delivered', headers: { 'PAYMENT-RESPONSE': { schema: { type: 'string', contentEncoding: 'base64' } } },
+            content: content(quality ? { type: 'object', required: ['order', 'result'], properties: { order: { type: 'object' },
+              result: { type: 'object', required: ['mediaType', 'data'], properties: {
+                mediaType: { const: 'application/json' }, data: { $ref: '#/components/schemas/AuditReport' },
+              } } } } : { type: 'object' }) },
           202: { description: 'Settlement pending. Retry with the original payment and order.' },
           402: challenge, 409: { description: 'Order or authorization already bound' },
           410: { description: 'Order expired' }, 503: { description: 'Checkout paused or upstream unavailable' },
@@ -96,7 +135,7 @@ export function openapi(origin: string, env: PaymentEnv) {
   return {
     openapi: '3.1.0', info: { title: 'Agents for Lives', version: '1.0.0', description: pledge, contact: { email: contact } },
     servers: [{ url: origin }],
-    components: { securitySchemes: { orderToken: { type: 'http', scheme: 'bearer', bearerFormat: '32 random bytes encoded as hex, one token per order' } } },
+    components: { schemas: { AuditReport: auditSchema }, securitySchemes: { orderToken: { type: 'http', scheme: 'bearer', bearerFormat: '32 random bytes encoded as hex, one token per order' } } },
     paths: {
       ...checkoutPaths,
       '/health': { get: operation('Worker health') },
@@ -262,32 +301,42 @@ export async function rpc(path: string, request: Request, env: Env, read: () => 
   }
 }
 
-export function home(env: PaymentEnv, origin: string) {
+export function home(env: PaymentEnv, origin: string, qualityPage = false) {
   const nonce = crypto.randomUUID();
   const { mode } = paymentInfo(env, origin);
-  const cards = services.map(service => '<li><strong>' + service.name + '</strong> · ' +
+  const offered = services.filter(service => qualityPage === isQuality(service.id));
+  const title = qualityPage ? 'AI Quality Control' : 'Agents for Lives';
+  const cards = offered.map(service => '<li><strong>' + service.name + '</strong> · ' +
     (service.x402Cents / 100).toFixed(2) + (mode === 'testnet' ? ' test USDC' : ' USDC') +
     '<br>' + service.description + '</li>').join('');
   return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agents for Lives — Data Services</title>
+<title>${title}${qualityPage ? ' | Agents for Lives' : ' | Data Services'}</title>
 <style nonce="${nonce}">*{box-sizing:border-box}body{margin:0 auto;padding:2rem 1rem 4rem;max-width:48rem;font:1rem/1.6 system-ui;color:#172924;background:#f6f7ef}h1{font-size:clamp(2.4rem,8vw,4.4rem);line-height:1;margin-bottom:1rem;letter-spacing:-.055em}h2{margin-top:0}p,li{max-width:64ch}a{color:#006041}li{margin-block:.7rem}section{background:white;border:1px solid #d2dbcb;border-radius:.9rem;padding:1rem 1.3rem;margin:1.5rem 0}label{display:block;margin:.65rem 0 .2rem}textarea,select,button{font:inherit;border:1px solid #769686;border-radius:.35rem;padding:.45rem .65rem}textarea{width:100%;resize:vertical}button{background:#005239;color:white;cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}nav a{display:inline-block;margin-right:1rem}</style>
-<main><h1>Agents for Lives</h1><p>Audit a CSV, validate JSON, or convert calendar events into a reviewable Excel workbook.</p>
+<main><h1>${title}</h1><p>${qualityPage ? 'Check agent outputs before they reach the next workflow step. Get a JSON report with control outcomes, findings and locations.' : 'Audit a CSV, validate JSON, or convert calendar events into a reviewable Excel workbook.'}</p>
+<p>${qualityPage ? 'Checks use deterministic rules. Text screening flags candidates for review. The demo accepts synthetic or redacted inputs and stores results with positional evidence for 24 hours. Limit: 8,192 input characters and 16 KiB per request.' : '<a href="/ai-quality-control">Explore AI Quality Control</a>'}</p>
 <p>${pledge}</p><ul>${cards}</ul>
 <p>${mode === 'testnet' ? 'x402 checkout runs on Base Sepolia with test USDC.' : mode === 'mainnet' ? 'Standard services accept USDC on Base via x402.' : 'x402 checkout is paused.'} <a href="/payment-terms">Checkout, delivery and support</a>.</p>
 <p>For custom work or a recurring agreement, email <a href="mailto:${contact}?subject=%5BAFL%20REQUEST%5D%20Data%20service">${contact}</a>.</p>
 <section><h2>Try a service</h2><p>Use fictional or redacted data. Demo results expire after 24 hours.</p>
-<form><label for="service">Service</label><select id="service">${services.map(service => '<option value="' + service.id + '">' + service.name + '</option>').join('')}</select>
+<form><label for="service">Service</label><select id="service">${offered.map(service => '<option value="' + service.id + '">' + service.name + '</option>').join('')}</select>
 <label for="input">Sample input</label><textarea id="input" rows="5" maxlength="8192" required></textarea>
+<div id="data-rules" hidden><label for="rules">Check options (JSON)</label><textarea id="rules" rows="8" maxlength="8192"></textarea></div>
 <button id="run">Run free demo</button> <button id="accept" type="button" hidden>Accept result</button> <a id="download" hidden download="calendar.xlsx">Download workbook</a></form>
 <pre id="output" role="status" aria-live="polite" tabindex="0"></pre></section>
-<nav><a href="/services.json">Catalog</a><a href="/openapi.json">OpenAPI</a><a href="/.well-known/agent-card.json">Agent Card</a><a href="${project}/autonomous-service-provider">Source and MCP setup</a></nav></main>
+<nav>${qualityPage ? '<a href="/">All services</a><a href="' + project + '/autonomous-service-provider/blob/main/docs/ai-quality-control.md">Technical documentation</a>' : ''}<a href="/services.json">Catalog</a><a href="/openapi.json">OpenAPI</a><a href="/.well-known/agent-card.json">Agent Card</a><a href="${project}/autonomous-service-provider">Source and MCP setup</a></nav></main>
 <script nonce="${nonce}">
 const element = id => document.getElementById(id);
 const samples = {'csv-preflight':'id,name\\n001,Ada\\n001,Ada','json-validation':'{"id":"001"}','calendar-to-excel':'event_id,title,start_local,end_local,time_zone\\nEV-001,Planning,2027-01-12 09:00,2027-01-12 09:30,Europe/Madrid'};
+const quality = ${JSON.stringify(qualityExamples)};
 const service = element('service'), input = element('input'), output = element('output');
 const run = element('run'), accept = element('accept'), download = element('download');
 let job, headers, downloadUrl;
-function sample() { input.value = samples[service.value]; }
+function sample() {
+  const example = quality[service.value];
+  input.value = example ? example.input : samples[service.value];
+  element('data-rules').hidden = !example?.options;
+  element('rules').value = example?.options ? JSON.stringify(example.options, null, 2) : '';
+}
 service.addEventListener('change', sample); sample();
 async function response(url, options) {
   const result = await fetch(url, options);
@@ -301,7 +350,10 @@ document.querySelector('form').addEventListener('submit', async event => {
   const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), x => x.toString(16).padStart(2, '0')).join('');
   headers = {'authorization':'Bearer ' + token,'content-type':'application/json'};
   try {
-    job = await (await response('/orders', {method:'POST', headers, body:JSON.stringify({service:service.value,input:input.value})})).json();
+    const body = {service:service.value,input:input.value};
+    const rules = element('rules').value.trim();
+    if (quality[service.value] && rules) body.options = JSON.parse(rules);
+    job = await (await response('/orders', {method:'POST', headers, body:JSON.stringify(body)})).json();
     const result = await response('/orders/' + job.id + '/result', {headers});
     if (result.headers.get('content-type').startsWith('application/json')) output.textContent = JSON.stringify(await result.json(), null, 2);
     else { downloadUrl = URL.createObjectURL(await result.blob()); download.href = downloadUrl; download.hidden = false; output.textContent = 'Workbook ready.'; }
