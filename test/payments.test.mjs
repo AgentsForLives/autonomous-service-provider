@@ -89,15 +89,21 @@ async function upstream(request) {
   return Response.json({ jsonrpc: '2.0', id: body.id, result });
 }
 
+function workerOptions(paused = false) {
+  return convertV4MiniflareOptions({
+    name: 'autonomous-service-provider', modules: true, modulesRoot: directory, scriptPath: join(directory, 'index.js'),
+    compatibilityDate: '2026-11-26',
+    bindings: { X402_MODE: 'testnet', X402_PAUSE_NEW: String(paused), OPERATOR_TOKEN: operator },
+    durableObjects: { ORDERS: { className: 'OrderBook', useSQLite: true } },
+    durableObjectsPersist: join(directory, 'orders'),
+    ratelimits: { INTAKE: { namespace_id: '872621', simple: { limit: 80, period: 60 } } }, outboundService: upstream,
+  });
+}
+
 before(async () => {
   await promisify(execFile)(process.execPath, ['node_modules/wrangler/bin/wrangler.js', 'deploy', '--dry-run', '--outdir', directory],
     { env: { ...process.env, WRANGLER_SEND_METRICS: 'false' } });
-  worker = new Miniflare(convertV4MiniflareOptions({
-    name: 'autonomous-service-provider', modules: true, modulesRoot: directory, scriptPath: join(directory, 'index.js'),
-    compatibilityDate: '2026-11-26', bindings: { X402_MODE: 'testnet', OPERATOR_TOKEN: operator },
-    durableObjects: { ORDERS: { className: 'OrderBook', useSQLite: true } },
-    ratelimits: { INTAKE: { namespace_id: '872621', simple: { limit: 40, period: 60 } } }, outboundService: upstream,
-  }));
+  worker = new Miniflare(workerOptions());
 });
 after(async () => {
   await worker?.dispose();
@@ -192,5 +198,78 @@ test('a successful facilitator response without matching USDC transfer cannot un
     assert.equal((await go('/orders/' + orderId + '/result', 'GET', { authorization: 'Bearer ' + token })).status, 402);
   } finally {
     incorrectAmount = false;
+  }
+});
+
+test('Base mainnet settlement stops before charging when free credits cannot be confirmed', async t => {
+  const { paymentConfig, receivingAddress, settle } = await import('../src/payments.ts');
+  const order = await purchase('json-validation');
+  const payload = { paymentPayload: order.payment };
+  const config = paymentConfig({ X402_MODE: 'mainnet' });
+  const payer = order.payment.payload.authorization.from;
+  const transaction = keccak256(toBytes('fixture-mainnet-receipt'));
+  const balance = { payTo: receivingAddress, network: config.network, status: 'available', exhausted: false };
+  let response;
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method === 'POST') {
+      calls++;
+      assert.equal(url, config.facilitator + '/settle');
+      return Response.json({ success: true, network: config.network, transaction, payer });
+    }
+    assert.equal(url.pathname, '/free-credits');
+    assert.equal(url.searchParams.get('payTo'), receivingAddress);
+    assert.equal(url.searchParams.get('network'), config.network);
+    return response;
+  });
+  for (const result of [
+    Response.json({ ...balance, status: 'low' }),
+    Response.json({ ...balance, status: 'exhausted', exhausted: true }),
+    Response.json({ ...balance, network }),
+    new Response(null, { status: 503 }),
+  ]) {
+    response = result;
+    await assert.rejects(() => settle(config, payload), { status: 503 });
+  }
+  assert.equal(calls, 0);
+  response = Response.json(balance);
+  assert.equal(await settle(config, payload), transaction);
+  assert.equal(calls, 1);
+});
+
+test('pausing payments blocks new checkout and preserves settlement recovery and paid results', async () => {
+  const paid = await purchase('json-validation');
+  const delivered = await (await paid.submit()).json();
+  const newOrder = await purchase('json-validation');
+  const pending = await purchase('json-validation');
+  failAfterBroadcast = true;
+  assert.equal((await pending.submit()).status, 503);
+  const count = settlementCount;
+  await worker.setOptions(workerOptions(true));
+  try {
+    const discovery = await (await go('/.well-known/x402')).json();
+    assert.deepEqual(discovery.resources, []);
+    assert.equal((await go('/x402/json-validation')).status, 503);
+    assert.equal((await newOrder.submit()).status, 503);
+    const result = '/orders/' + delivered.order.id + '/result';
+    assert.equal((await go(result, 'GET', { authorization: 'Bearer ' + paid.token })).status, 200);
+    assert.equal((await paid.submit()).status, 200);
+    assert.equal((await pending.submit()).status, 200);
+    assert.equal(settlementCount, count);
+  } finally {
+    await worker.setOptions(workerOptions());
+  }
+});
+
+test('Base mainnet offers include PayAI Bazaar discovery for the three services', async () => {
+  const { paymentChallenge, paymentConfig } = await import('../src/payments.ts');
+  const { services } = await import('../src/services.ts');
+  const { validateDiscoveryExtension } = await import('@x402/extensions/bazaar');
+  const config = paymentConfig({ X402_MODE: 'mainnet' });
+  for (const service of services) {
+    const { accepts, extensions } = paymentChallenge(config, origin, service);
+    assert.equal(accepts[0].amount, String(service.x402Cents * 10000));
+    assert.equal(extensions.bazaar.info.input.method, 'POST');
+    assert.equal(validateDiscoveryExtension(extensions.bazaar).valid, true);
   }
 });

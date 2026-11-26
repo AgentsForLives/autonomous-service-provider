@@ -10,6 +10,7 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
+    "@x402/extensions": "2.32.0",
     "fflate": "0.8.2"
   },
   "devDependencies": {

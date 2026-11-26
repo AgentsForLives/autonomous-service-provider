@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { object, Problem, requireValue, run, serviceFor, services, xlsx } from './services.ts';
 import { agentCard, catalog, home, openapi, rpc } from './interfaces.ts';
-import { confirm, encodedHeader, firstBlock, paymentChallenge, paymentConfig, paymentInfo, readPayment,
+import { confirm, encodedHeader, firstBlock, newPaymentsPaused, paymentChallenge, paymentConfig, paymentInfo, readPayment,
   recoverTransaction, settle, verify, type Payment, type PaymentEnv, type Proof } from './payments.ts';
 
 type Bindings = PaymentEnv & { ORDERS: DurableObjectNamespace<OrderBook>; OPERATOR_TOKEN?: string; INTAKE: RateLimit };
@@ -118,6 +118,7 @@ export class OrderBook extends DurableObject<Bindings> {
         return JSON.stringify({ proof, order: publicOrder(previous), result: previous.result });
       }
       if (!intent) {
+        if (newPaymentsPaused(this.env)) throw new Problem(503, 'New x402 payments are paused');
         if (this.sql.exec('SELECT 1 FROM x402_intents WHERE authorization = ?', authorization).toArray().length) {
           throw new Problem(409, 'Authorization already belongs to another order');
         }
@@ -135,7 +136,10 @@ export class OrderBook extends DurableObject<Bindings> {
         transaction = await recoverTransaction(config, payment, intent.first_block);
       }
       // A timeout can occur after the facilitator broadcasts. Persist the nonce first and retry only that nonce.
-      if (!transaction && Number(auth.validBefore) > Date.now() / 1000 + 3) transaction = await settle(config, payment);
+      if (!transaction && Number(auth.validBefore) > Date.now() / 1000 + 3) {
+        if (newPaymentsPaused(this.env)) throw new Problem(503, 'New x402 payments are paused');
+        transaction = await settle(config, payment);
+      }
       if (!transaction) return JSON.stringify({ pending: true });
       this.sql.exec('UPDATE x402_intents SET transaction_hash = ? WHERE order_id = ?', transaction, order.id);
       const proof = await confirm(config, payment, transaction);
@@ -336,6 +340,9 @@ async function checkout(request: Request, env: Bindings, serviceId: string) {
     return request.method === 'HEAD' ? new Response(null, { status: 402, headers: response.headers }) : response;
   };
   const signature = request.headers.get('payment-signature');
+  if ((!signature || request.method !== 'POST') && newPaymentsPaused(env)) {
+    throw new Problem(503, 'New x402 payments are paused');
+  }
   if (request.method !== 'POST') return challenge();
 
   if (!signature && !request.body) return challenge();
@@ -392,7 +399,7 @@ export default {
         if (pathname === '/openapi.json') return json(openapi(origin, env));
         if (pathname === '/.well-known/agent-card.json') return json(agentCard(origin, env));
         if (pathname === '/.well-known/x402') return json({ version: 1, mode: paymentInfo(env, origin).mode,
-          resources: paymentConfig(env) ? services.map(service => origin + '/x402/' + service.id) : [] });
+          resources: paymentConfig(env) && !newPaymentsPaused(env) ? services.map(service => origin + '/x402/' + service.id) : [] });
         if (pathname === '/payment-terms') return new Response(paymentTerms(env, origin), { headers: {
           'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
         } });

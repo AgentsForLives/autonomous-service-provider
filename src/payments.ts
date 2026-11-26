@@ -1,3 +1,4 @@
+import { declareDiscoveryExtension } from '@x402/extensions/bazaar';
 import { object, Problem, type Service } from './services.ts';
 
 export const receivingAddress = '0x17CD0861f8c081c310c15C79717D89589013cD24';
@@ -10,7 +11,8 @@ const sepolia = {
   rpc: 'https://sepolia.base.org', facilitator: 'https://x402.org/facilitator', testnet: true,
 };
 type Config = typeof base;
-export type PaymentEnv = { X402_MODE?: string };
+export type PaymentEnv = { X402_MODE?: string; X402_PAUSE_NEW?: string };
+export const newPaymentsPaused = (env: PaymentEnv) => env.X402_PAUSE_NEW === 'true';
 export function paymentConfig(env: PaymentEnv): Config | undefined {
   if (env.X402_MODE === 'testnet') return sepolia;
   if (env.X402_MODE === 'mainnet') return base;
@@ -33,15 +35,37 @@ export function paymentInfo(env: PaymentEnv, origin: string) {
     protocol: 'x402', version: 2, mode: config ? (config.testnet ? 'testnet' : 'mainnet') : 'off',
     network: config?.network, asset: config?.asset, token: 'USDC',
     endpointTemplate: origin + '/x402/{service}', methods: ['POST'],
-    terms: origin + '/payment-terms', commercialPayments: config?.testnet === false,
+    terms: origin + '/payment-terms', paused: newPaymentsPaused(env),
+    commercialPayments: config?.testnet === false && !newPaymentsPaused(env),
   };
+}
+
+const discoveryExamples: Record<Service['id'], string> = {
+  'csv-preflight': 'id,name\n001,Ada',
+  'json-validation': '{"id":"001"}',
+  'calendar-to-excel': 'event_id,title,start_local,end_local,time_zone\nEV-1,Planning,2027-01-12 09:00,2027-01-12 09:30,Europe/Madrid',
+};
+
+function discoveryFor(service: Service) {
+  const { bazaar } = declareDiscoveryExtension({
+    input: { input: discoveryExamples[service.id] }, bodyType: 'json',
+    inputSchema: {
+      properties: { input: { type: 'string' }, options: { type: 'object' } },
+      required: ['input'],
+    },
+  });
+  return { bazaar: { ...bazaar, info: { ...bazaar.info, input: { ...bazaar.info.input, method: 'POST' } } } };
 }
 
 export function paymentChallenge(config: Config, origin: string, service: Service, error?: string) {
   return {
     x402Version: 2,
     error,
-    resource: { url: origin + '/x402/' + service.id, description: service.description, mimeType: 'application/json' },
+    resource: {
+      url: origin + '/x402/' + service.id, description: service.description, mimeType: 'application/json',
+      serviceName: service.name, tags: ['data', 'automation'],
+    },
+    extensions: config.testnet ? undefined : discoveryFor(service),
     accepts: [{
       scheme: 'exact', network: config.network, amount: String(service.x402Cents * 10000), asset: config.asset,
       payTo: receivingAddress, maxTimeoutSeconds, extra: { name: config.name, version: '2', assetTransferMethod: 'eip3009' },
@@ -74,9 +98,14 @@ export function readPayment(encoded: string, challenge: Challenge) {
       typeof validBefore !== 'string' || !/^\d{1,12}$/.test(validBefore) || Number(validBefore) <= Number(validAfter) ||
       typeof payload.signature !== 'string' || !/^0x(?:[0-9a-f]{2}){1,1024}$/i.test(payload.signature)) throw new Error();
     const authorization: Authorization = { from, to: to as string, value, validAfter, validBefore, nonce };
+    const echo = supplied.extensions;
+    const extensions = echo && typeof echo === 'object' && Object.hasOwn(echo, 'bazaar') ? challenge.extensions : undefined;
     return {
       x402Version: 2, paymentRequirements: expected,
-      paymentPayload: { x402Version: 2, resource: challenge.resource, accepted: expected, payload: { authorization, signature: payload.signature } },
+      paymentPayload: {
+        x402Version: 2, resource: challenge.resource, accepted: expected,
+        payload: { authorization, signature: payload.signature }, extensions,
+      },
     };
   } catch {
     throw new Problem(402, 'Payment authorization does not match the offer');
@@ -106,7 +135,21 @@ export async function verify(config: Config, payment: Payment) {
   if (verified.isValid !== true || !sameHex(verified.payer, from)) throw new Problem(402, 'Payment authorization was rejected');
 }
 
+async function requireFreeCredits(config: Config) {
+  const url = new URL('/free-credits', config.facilitator);
+  url.searchParams.set('payTo', receivingAddress);
+  url.searchParams.set('network', config.network);
+  const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(8000) });
+  if (!response.ok) throw new Problem(503, 'Free settlement credits cannot be verified');
+  const credits = object(await response.json());
+  if (!sameHex(credits.payTo, receivingAddress) || credits.network !== config.network ||
+    credits.status !== 'available' || credits.exhausted !== false) {
+    throw new Problem(503, 'New settlements paused: sufficient free credits could not be confirmed');
+  }
+}
+
 export async function settle(config: Config, payment: Payment) {
+  if (!config.testnet) await requireFreeCredits(config);
   const result = await post(config.facilitator + '/settle', payment);
   if (result.success === true && result.network === config.network && validHash(result.transaction) &&
     sameHex(result.payer, payment.paymentPayload.payload.authorization.from)) return result.transaction.toLowerCase();
